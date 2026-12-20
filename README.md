@@ -1,4 +1,4 @@
-# Excubitor 🦊
+# Excubitor - the supervisor process for skulk
 
 ```
   /|,,  "))   __
