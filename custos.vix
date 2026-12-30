@@ -19,7 +19,8 @@
 #                      # (lock_account: true), and logs every action it took
 #
 # `root` is always trusted, no matter what the config says. Removal needs
-# root: without it the fox warns you that it has no teeth.
+# root it bites through `sudo -n` (see \`custos.vix teeth\`); without either,
+# it growls only.
 #
 # Working with Excubitor: run the fox as a supervised service, so a
 # trespasser who kills the fox only gets it back, with backoff:
@@ -183,7 +184,7 @@ fn resolve_config_path(explicit) {
 
 fn fill_defaults(conf) {
     let defs = {trusted: [], poll: 30, enforce: false, lock_account: false,
-                allow_self: false, log: "custos.log"}
+                allow_self: false, use_sudo: true, log: "custos.log"}
     for k in keys(defs) {
         if not has(conf, k) {
             conf[k] = defs[k]
@@ -228,8 +229,9 @@ fn current_user() {
     return trim(r.out)
 }
 
-# enforce as non-root can only ever remove the fox's own user — never the
-# goal — so it downgrades to growl-only instead of pretending to have teeth.
+# enforce needs teeth: root's own, or — if use_sudo allows it — the two
+# removal commands granted to this user via NOPASSWD sudoers. Without either,
+# a non-root fox downgrades to growl-only instead of pretending.
 fn effective_enforce(conf) {
     if not conf.enforce {
         return false
@@ -237,18 +239,51 @@ fn effective_enforce(conf) {
     if am_root() {
         return true
     }
-    eprint("~^._.^~ enforce is on but you are not root — a non-root fox can only " +
-        "remove its own user, so it will growl only. Run it as root for teeth.")
+    if conf.use_sudo {
+        return true
+    }
+    eprint("~^._.^~ enforce is on but you are not root and use_sudo is off — a non-root " +
+        "fox can only remove its own user, so it will growl only. " +
+        "Run it as root, or grant the removal commands via sudo (see `custos.vix teeth`).")
     return false
+}
+
+# Non-root foxes bite through `sudo -n` — never prompts, fails cleanly when
+# the sudoers entry is missing — so removal needs a narrow NOPASSWD entry,
+# not a root shell. `custos.vix teeth` prints the exact lines.
+fn removal_prefix(conf) {
+    if not am_root() and conf.use_sudo {
+        return "sudo -n "
+    }
+    return ""
+}
+
+fn first_line(s) {
+    let t = trim(squeeze(s))
+    if t == "" {
+        return ""
+    }
+    return split(t, "\n")[0]
 }
 
 fn remove_user(conf, name) {
     let acts = []
-    let k = run("pkill -KILL -u " + shquote(name) + " 2>/dev/null")
-    acts.push("pkill -KILL -u " + name + " (rc " + str(k.code) + ")")
+    let pre = removal_prefix(conf)
+    let k = run(pre + "pkill -KILL -u " + shquote(name))
+    let line = pre + "pkill -KILL -u " + name + " (rc " + str(k.code)
+    let note = first_line(k.err)
+    if note != "" {
+        line = line + ": " + note
+    }
+    acts.push(line + ")")
     if conf.lock_account {
-        let l = run("usermod -L " + shquote(name) + " 2>/dev/null")
-        acts.push("usermod -L " + name + " (rc " + str(l.code) + ")")
+        let l = run(pre + "usermod -L " + shquote(name))
+        let uline = pre + "usermod -L " + name + " (rc " + str(l.code)
+        let unote = first_line(l.err)
+        if unote != "" {
+            uline = uline + ": " + unote
+        }
+        acts.push(uline + ")")
     }
     return join(acts, "; ")
 }
@@ -332,8 +367,7 @@ fn cmd_who(conf, cfg_path) {
 
 fn cmd_scan(conf, cfg_path) {
     print(config_note(cfg_path, conf))
-    warn_if_toothless(conf)
-    let n = do_scan(conf, conf.enforce, {})
+    let n = do_scan(conf, effective_enforce(conf), {})
     print("~^._.^~ scan: " + str(n) + " trespasser(s) seen — logged to " + conf.log)
 }
 
@@ -347,6 +381,32 @@ fn cmd_watch(conf, cfg_path) {
         do_scan(conf, acting, already)
         sleep(conf.poll)
     }
+}
+
+fn cmd_teeth() {
+    let me = current_user()
+    print("to give " + me + "'s fox teeth without running it as root,")
+    print("allow exactly the two removal commands via sudo (no password):")
+    print("")
+    print("  # find the paths first — they vary by distro:")
+    print("  command -v pkill usermod")
+    print("")
+    print("  # then, as root:")
+    print("  visudo -f /etc/sudoers.d/custos")
+    print("  # with this content (adjust the paths):")
+    print("  " + me + " ALL=(root) NOPASSWD: /usr/bin/pkill -KILL -u *, /usr/sbin/usermod -L *")
+    print("")
+    print("then test as " + me + " — rc 1 means sudo worked and only the user was missing:")
+    print("  sudo -n pkill -KILL -u custos-self-test-nonexistent")
+    print("")
+    print("stricter alternative: a root-owned helper that validates the name itself,")
+    print("and a sudoers line naming only that helper:")
+    print("  /usr/local/lib/custos/kill-user  (root:root, 0755): exec pkill -KILL -u \"$1\"")
+    print("  " + me + " ALL=(root) NOPASSWD: /usr/local/lib/custos/kill-user")
+    print("")
+    print("note: a wildcard sudoers entry is powerful — the fox only ever runs")
+    print("`pkill -KILL -u <name-from-who>` and `usermod -L <name>`, but you are")
+    print("trusting it (and anyone who can edit its config) with those two commands.")
 }
 
 fn cmd_excubitor() {
@@ -382,6 +442,7 @@ fn usage() {
     print("  scan        one pass: growl at (and, if enforce, remove) trespassers")
     print("  watch       scan every poll seconds — run this under Excubitor")
     print("  excubitor   is the supervisor on duty?")
+    print("  teeth       how to give a non-root fox removal teeth via sudo")
     print("  help        this text")
     print("")
     print("options: --config <file> (or -c, or $CUSTOS_CONFIG) — default custos.conf.vix")
@@ -431,6 +492,10 @@ if cmd == "scan" {
 }
 if cmd == "watch" {
     cmd_watch(conf, cfg_path)
+    exit(0)
+}
+if cmd == "teeth" {
+    cmd_teeth()
     exit(0)
 }
 if cmd == "excubitor" {
