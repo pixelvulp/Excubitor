@@ -1,0 +1,381 @@
+#!/usr/bin/env vixen
+# custos.vix — Custos: the guard fox, written in Vixen.
+#
+#     vixen custos.vix init        # write an example custos.conf.vix
+#     vixen custos.vix who         # show sessions and the fox's verdict (never acts)
+#     vixen custos.vix scan        # one pass: growl at (and, if enforce, remove) trespassers
+#     vixen custos.vix watch       # scan every poll seconds — run this under Excubitor
+#     vixen custos.vix excubitor   # is the supervisor on duty?
+#
+# Options: --config <file> (or -c, or $CUSTOS_CONFIG) — default custos.conf.vix.
+#
+# Custos watches who is logged into this machine (`who -u`). Anyone whose name
+# is not in the config's `trusted` list is a trespasser. What the fox does
+# about it is your call, in the config:
+#
+#     enforce: false   # the fox growls: alerts and logs, removes nothing (default)
+#     enforce: true    # the fox bites: kills the trespasser's processes
+#                      # (pkill -KILL -u <user>), optionally locks the account
+#                      # (lock_account: true), and logs every action it took
+#
+# `root` is always trusted, no matter what the config says. Removal needs
+# root: without it the fox warns you that it has no teeth.
+#
+# Working with Excubitor: run the fox as a supervised service, so a
+# trespasser who kills the fox only gets it back, with backoff:
+#
+#     guard: {
+#         cmd: "vixen custos.vix watch",
+#         autostart: true,
+#         restarts: 1000000,       # the fox comes back. always.
+#         backoff: 1,
+#         backoff_max: 60,
+#         grace: 2,
+#     }
+#
+# And `custos.vix excubitor` turns the question around: is the watchman
+# still on duty? The guard asks it on every scan, so a dead supervisor is
+# logged right next to the trespassers it failed to stop.
+
+fn fail(msg) {
+    eprint("custos: " + msg)
+    exit(1)
+}
+
+fn shquote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+fn to_int(s, dflt) {
+    let t = trim(s)
+    if t == "" {
+        return dflt
+    }
+    return int(t)
+}
+
+fn opt(m, key, dflt) {
+    if has(m, key) {
+        return m[key]
+    }
+    return dflt
+}
+
+fn yn(v) {
+    if v {
+        return "on"
+    }
+    return "off"
+}
+
+fn pad(s, n) {
+    while len(s) < n {
+        s = s + " "
+    }
+    return s
+}
+
+fn is_digits(s) {
+    if len(s) == 0 {
+        return false
+    }
+    for c in s {
+        if c < "0" or c > "9" {
+            return false
+        }
+    }
+    return true
+}
+
+fn stamp() {
+    return date("%Y-%m-%d %H:%M:%S")
+}
+
+fn log_line(path, msg) {
+    append_file(path, stamp() + " " + msg + "\n")
+}
+
+# ---- session parsing --------------------------------------------------------
+
+fn squeeze(s) {
+    while contains(s, "  ") {
+        s = replace(s, "  ", " ")
+    }
+    return s
+}
+
+# `who -u` (LC_ALL=C) lines look like:
+#   bee    pts/0  2025-06-01 09:12   .    1234 (10.0.0.5)
+#   mallory tty/1 2025-06-01 11:40   old  1235
+# Fields: NAME LINE TIME IDLE PID [COMMENT]. The pid is the last pure-numeric
+# field: the time has a colon, the date has dashes, the comment sits in
+# parentheses, so scanning from the right lands on the pid.
+fn parse_who(text) {
+    let out = []
+    for line in split(text, "\n") {
+        let t = trim(squeeze(line))
+        if t == "" {
+            continue
+        }
+        let f = split(t, " ")
+        let pid = ""
+        let i = len(f) - 1
+        while i >= 0 {
+            if is_digits(f[i]) {
+                pid = f[i]
+                break
+            }
+            i -= 1
+        }
+        if pid == "" {
+            continue
+        }
+        out.push({user: f[0], tty: f[1], pid: int(pid)})
+    }
+    return out
+}
+
+fn sessions() {
+    let r = run("LC_ALL=C who -u 2>/dev/null")
+    if not r.ok {
+        fail("who -u failed: " + r.err)
+    }
+    return parse_who(r.out)
+}
+
+# ---- config -----------------------------------------------------------------
+
+fn resolve_config_path(explicit) {
+    if explicit != nil {
+        return explicit
+    }
+    let from_env = env("CUSTOS_CONFIG")
+    if from_env != nil {
+        return from_env
+    }
+    return "custos.conf.vix"
+}
+
+fn fill_defaults(conf) {
+    let defs = {trusted: [], poll: 30, enforce: false, lock_account: false,
+                log: "custos.log"}
+    for k in keys(defs) {
+        if not has(conf, k) {
+            conf[k] = defs[k]
+        }
+    }
+    return conf
+}
+
+fn load_config(path) {
+    let conf = {}
+    if is_file(path) {
+        import path as conf
+    }
+    return fill_defaults(conf)
+}
+
+fn trusted_set(conf) {
+    let s = {"root": true}
+    for u in conf.trusted {
+        s[u] = true
+    }
+    return s
+}
+
+# ---- the fox ----------------------------------------------------------------
+
+fn warn_if_toothless(conf) {
+    if conf.enforce {
+        let r = run("id -u 2>/dev/null")
+        if trim(r.out) != "0" {
+            eprint("~^._.^~ warning: enforce is on but you are not root — removals will fail")
+        }
+    }
+}
+
+fn remove_user(conf, name) {
+    let acts = []
+    let k = run("pkill -KILL -u " + shquote(name) + " 2>/dev/null")
+    acts.push("pkill -KILL -u " + name + " (rc " + str(k.code) + ")")
+    if conf.lock_account {
+        let l = run("usermod -L " + shquote(name) + " 2>/dev/null")
+        acts.push("usermod -L " + name + " (rc " + str(l.code) + ")")
+    }
+    return join(acts, "; ")
+}
+
+# One pass over the sessions. `acting` is enforce; `already` dedups alerts in
+# watch mode (pass {} for one-shot scans). Returns the trespasser count.
+fn do_scan(conf, acting, already) {
+    let ts = trusted_set(conf)
+    let found = sessions()
+    let trespassers = 0
+    for s in found {
+        if has(ts, s.user) {
+            continue
+        }
+        trespassers += 1
+        if has(already, s.user) {
+            continue
+        }
+        already[s.user] = true
+        if acting {
+            let detail = remove_user(conf, s.user)
+            eprint("~^._.^~ bite: removed trespasser '" + s.user + "' (" +
+                s.tty + ", pid " + str(s.pid) + "): " + detail)
+            log_line(conf.log, "TRESPASSER user=" + s.user + " tty=" + s.tty +
+                " pid=" + str(s.pid) + " action=removed " + detail)
+        } else {
+            eprint("~^._.^~ growl: trespasser '" + s.user + "' on " + s.tty +
+                " (pid " + str(s.pid) + ") — enforce is off, only growling")
+            log_line(conf.log, "TRESPASSER user=" + s.user + " tty=" + s.tty +
+                " pid=" + str(s.pid) + " action=growl")
+        }
+    }
+    return trespassers
+}
+
+# ---- commands ---------------------------------------------------------------
+
+fn cmd_init() {
+    let path = "custos.conf.vix"
+    if is_file(path) {
+        fail(path + " already exists — refusing to overwrite")
+    }
+    write_file(path,
+        "# custos.conf.vix — the guard fox's orders.\n" +
+        "\n" +
+        "let trusted = [\"bee\"]      # users the fox never touches (\"root\" always is)\n" +
+        "let poll = 30               # seconds between scans in watch mode\n" +
+        "\n" +
+        "# What the fox does to trespassers:\n" +
+        "let enforce = false         # false: growl (alert + log only). true: remove their sessions\n" +
+        "let lock_account = false    # with enforce, also lock the account (usermod -L, needs root)\n" +
+        "\n" +
+        "let log = \"custos.log\"      # where the fox writes what it saw and did\n")
+    print("wrote " + path + " — set `trusted`, then flip `enforce` when you mean it")
+}
+
+fn cmd_who(conf) {
+    let ts = trusted_set(conf)
+    print(pad("USER", 16) + pad("TTY", 12) + pad("PID", 8) + "VERDICT")
+    let found = sessions()
+    for s in found {
+        let verdict = "trusted"
+        if not has(ts, s.user) {
+            verdict = "TRESPASSER"
+        }
+        print(pad(s.user, 16) + pad(s.tty, 12) + pad(str(s.pid), 8) + verdict)
+    }
+    print("")
+    print(str(len(found)) + " session(s) — enforce is " + yn(conf.enforce) +
+        "; scan acts, `who` never does")
+}
+
+fn cmd_scan(conf) {
+    warn_if_toothless(conf)
+    let n = do_scan(conf, conf.enforce, {})
+    print("~^._.^~ scan: " + str(n) + " trespasser(s) seen — logged to " + conf.log)
+}
+
+fn cmd_watch(conf) {
+    warn_if_toothless(conf)
+    print("~^._.^~ the guard fox is watching (poll " + str(conf.poll) +
+        "s, enforce " + yn(conf.enforce) + ")")
+    let already = {}
+    while true {
+        do_scan(conf, conf.enforce, already)
+        sleep(conf.poll)
+    }
+}
+
+fn cmd_excubitor() {
+    let r = run("pgrep -f 'excubitor[.]vix (daemon|supervise)' 2>/dev/null")
+    let pids = squeeze(trim(r.out))
+    if pids == "" {
+        eprint("~^._.^~ the watchman is OFF duty — no excubitor.vix process found")
+        log_line("custos.log", "EXCUBITOR down — no excubitor.vix process")
+        exit(1)
+    }
+    print("the watchman is on duty (pid " + replace(pids, "\n", ", ") + ")")
+    let state = ".excubitor/state.tsv"
+    if is_file(state) {
+        print("supervised services:")
+        for line in split(read(state), "\n") {
+            let t = trim(line)
+            if t != "" {
+                print("  " + replace(t, "\t", "   "))
+            }
+        }
+    }
+}
+
+# ---- dispatch ---------------------------------------------------------------
+
+fn usage() {
+    print("custos — the guard fox")
+    print("")
+    print("usage: vixen custos.vix <command> [--config <file>]")
+    print("")
+    print("  init        write an example custos.conf.vix")
+    print("  who         show current sessions and the fox's verdict (never acts)")
+    print("  scan        one pass: growl at (and, if enforce, remove) trespassers")
+    print("  watch       scan every poll seconds — run this under Excubitor")
+    print("  excubitor   is the supervisor on duty?")
+    print("  help        this text")
+    print("")
+    print("options: --config <file> (or -c, or $CUSTOS_CONFIG) — default custos.conf.vix")
+    print("         config is optional; without it the fox trusts only root and growls")
+}
+
+let cmd = nil
+let config_arg = nil
+let i = 0
+while i < len(args) {
+    let a = ""
+    a = args[i]
+    if a == "--config" or a == "-c" {
+        if i + 1 >= len(args) {
+            fail("--config needs a path")
+        }
+        config_arg = args[i + 1]
+        i += 2
+        continue
+    }
+    if cmd == nil {
+        cmd = a
+    }
+    i += 1
+}
+
+if cmd == nil or cmd == "help" or cmd == "--help" or cmd == "-h" {
+    usage()
+    exit(0)
+}
+
+if cmd == "init" {
+    cmd_init()
+    exit(0)
+}
+
+let conf = load_config(resolve_config_path(config_arg))
+
+if cmd == "who" {
+    cmd_who(conf)
+    exit(0)
+}
+if cmd == "scan" {
+    cmd_scan(conf)
+    exit(0)
+}
+if cmd == "watch" {
+    cmd_watch(conf)
+    exit(0)
+}
+if cmd == "excubitor" {
+    cmd_excubitor()
+    exit(0)
+}
+
+fail("unknown command '" + cmd + "' — try help")

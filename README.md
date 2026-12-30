@@ -89,6 +89,59 @@ let state_dir = ".excubitor"    # optional (default .excubitor): state, pids, lo
 - The daemon **hops to the fast `--native` engine** for its poll loop (the
   same trick `vixwatch.vix` uses in the Vixen repo).
 
+## The guard fox — custos.vix
+
+**Custos** (Latin: *the guard*) is the sentry that pairs with the watchman.
+It watches who is logged into the machine (`who -u`), and anyone not on its
+`trusted` list is a trespasser. One file, same interpreter, no new
+dependencies:
+
+```sh
+vixen custos.vix init        # write an example custos.conf.vix
+vixen custos.vix who         # show sessions + the fox's verdict (never acts)
+vixen custos.vix scan        # one pass: growl at (and, if enforce, remove) trespassers
+vixen custos.vix watch       # scan every poll seconds — run this under Excubitor
+vixen custos.vix excubitor   # is the watchman on duty?
+```
+
+Its config (`custos.conf.vix`, also a Vixen module — optional; without it the
+fox trusts only root and growls):
+
+```vix
+let trusted = ["bee"]      # users the fox never touches ("root" always is)
+let poll = 30              # seconds between scans in watch mode
+let enforce = false        # false: growl (alert + log). true: remove their sessions
+let lock_account = false   # with enforce, also lock the account (needs root)
+let log = "custos.log"     # where the fox writes what it saw and did
+```
+
+`enforce` is the fox's teeth, and it ships **off**: `false` only alerts and
+logs. `true` removes a trespasser with `pkill -KILL -u <user>` (optionally
+`usermod -L`), logs every command it ran and its exit code. Removal needs
+root; without it the fox warns that it has no teeth. `root` is always
+trusted, whatever the config says.
+
+The pairing is mutual. Run the fox as a supervised service, so a trespasser
+who kills the fox only gets it back with backoff:
+
+```vix
+let services = {
+    guard: {
+        cmd: "vixen custos.vix watch",
+        autostart: true,
+        restarts: 1000000,       # the fox comes back. always.
+        backoff: 1,
+        backoff_max: 60,
+        grace: 2,
+    },
+}
+```
+
+And `custos.vix excubitor` turns the question around — it checks for a live
+`excubitor.vix daemon`/`supervise` process and reports the supervised
+services, alerting and logging `EXCUBITOR down` (exit code 1) when the
+watchman is off duty.
+
 ## Limits worth knowing
 
 - `cmd` should stay in the foreground: a command that backgrounds its own
