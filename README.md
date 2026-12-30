@@ -116,6 +116,7 @@ let poll = 30              # seconds between scans in watch mode
 let enforce = false        # false: growl (alert + log). true: remove their sessions
 let lock_account = false   # with enforce, also lock the account (needs root)
 let allow_self = false     # let the fox remove its own user? almost always no
+let use_sudo = true        # non-root teeth: remove via `sudo -n` (needs a sudoers entry)
 let log = "custos.log"     # where the fox writes what it saw and did
 ```
 
@@ -124,9 +125,13 @@ logs. `true` removes a trespasser with `pkill -KILL -u <user>` (optionally
 `usermod -L`), logs every command it ran and its exit code. Three guards
 against biting the wrong leg:
 
-- **enforce as non-root downgrades to growl-only.** A non-root fox can only
-  ever remove its own user — never the goal — so it says so and refuses to
-  act. Run it as root for teeth.
+- **A non-root fox bites through `sudo -n`.** The kernel won't let bee kill
+  another user's processes, so the fox prefixes the two removal commands
+  with `sudo -n` (never prompts; fails cleanly when no sudoers entry exists)
+  and logs the command, its exit code and stderr. Give it teeth with a
+  narrow sudoers entry — `custos.vix teeth` prints the exact lines for the
+  current user. With `use_sudo: false`, non-root enforce downgrades to
+  growl-only instead.
 - **The fox never removes its own user** unless `allow_self: true` says it
   may (the one legitimate case: locking your own compromised account from
   another machine).
