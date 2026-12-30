@@ -135,12 +135,37 @@ fn parse_who(text) {
     return out
 }
 
+# `w -h` lines: USER TTY FROM LOGIN@ IDLE JCPU PCPU [WHAT] — no pid column,
+# so sessions from this source report pid 0 (removal is pkill -u anyway).
+fn parse_w(text) {
+    let out = []
+    for line in split(text, "\n") {
+        let t = trim(squeeze(line))
+        if t == "" {
+            continue
+        }
+        let f = split(t, " ")
+        if len(f) < 2 {
+            continue
+        }
+        out.push({user: f[0], tty: f[1], pid: 0})
+    }
+    return out
+}
+
 fn sessions() {
     let r = run("LC_ALL=C who -u 2>/dev/null")
-    if not r.ok {
-        fail("who -u failed: " + r.err)
+    if r.ok {
+        let out = parse_who(r.out)
+        if len(out) > 0 {
+            return out
+        }
     }
-    return parse_who(r.out)
+    let w = run("LC_ALL=C w -h 2>/dev/null")
+    if not w.ok {
+        fail("who -u and w -h both failed: " + r.err + " / " + w.err)
+    }
+    return parse_w(w.out)
 }
 
 # ---- config -----------------------------------------------------------------
@@ -158,7 +183,7 @@ fn resolve_config_path(explicit) {
 
 fn fill_defaults(conf) {
     let defs = {trusted: [], poll: 30, enforce: false, lock_account: false,
-                log: "custos.log"}
+                allow_self: false, log: "custos.log"}
     for k in keys(defs) {
         if not has(conf, k) {
             conf[k] = defs[k]
@@ -193,13 +218,28 @@ fn config_note(path, conf) {
 
 # ---- the fox ----------------------------------------------------------------
 
-fn warn_if_toothless(conf) {
-    if conf.enforce {
-        let r = run("id -u 2>/dev/null")
-        if trim(r.out) != "0" {
-            eprint("~^._.^~ warning: enforce is on but you are not root — removals will fail")
-        }
+fn am_root() {
+    let r = run("id -u 2>/dev/null")
+    return trim(r.out) == "0"
+}
+
+fn current_user() {
+    let r = run("id -un 2>/dev/null")
+    return trim(r.out)
+}
+
+# enforce as non-root can only ever remove the fox's own user — never the
+# goal — so it downgrades to growl-only instead of pretending to have teeth.
+fn effective_enforce(conf) {
+    if not conf.enforce {
+        return false
     }
+    if am_root() {
+        return true
+    }
+    eprint("~^._.^~ enforce is on but you are not root — a non-root fox can only " +
+        "remove its own user, so it will growl only. Run it as root for teeth.")
+    return false
 }
 
 fn remove_user(conf, name) {
@@ -228,6 +268,13 @@ fn do_scan(conf, acting, already) {
             continue
         }
         already[s.user] = true
+        if acting and s.user == current_user() and not conf.allow_self {
+            eprint("~^._.^~ '" + s.user + "' is the fox's own user — refusing to bite " +
+                "its own tail (set allow_self: true to override)")
+            log_line(conf.log, "TRESPASSER user=" + s.user + " tty=" + s.tty +
+                " pid=" + str(s.pid) + " action=self-skipped")
+            continue
+        }
         if acting {
             let detail = remove_user(conf, s.user)
             eprint("~^._.^~ bite: removed trespasser '" + s.user + "' (" +
@@ -260,6 +307,7 @@ fn cmd_init() {
         "# What the fox does to trespassers:\n" +
         "let enforce = false         # false: growl (alert + log only). true: remove their sessions\n" +
         "let lock_account = false    # with enforce, also lock the account (usermod -L, needs root)\n" +
+        "let allow_self = false      # let the fox remove its own user? almost always no\n" +
         "\n" +
         "let log = \"custos.log\"      # where the fox writes what it saw and did\n")
     print("wrote " + path + " — set `trusted`, then flip `enforce` when you mean it")
@@ -291,12 +339,12 @@ fn cmd_scan(conf, cfg_path) {
 
 fn cmd_watch(conf, cfg_path) {
     print(config_note(cfg_path, conf))
-    warn_if_toothless(conf)
+    let acting = effective_enforce(conf)
     print("~^._.^~ the guard fox is watching (poll " + str(conf.poll) +
-        "s, enforce " + yn(conf.enforce) + ")")
+        "s, enforce " + yn(acting) + ")")
     let already = {}
     while true {
-        do_scan(conf, conf.enforce, already)
+        do_scan(conf, acting, already)
         sleep(conf.poll)
     }
 }
