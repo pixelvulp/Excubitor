@@ -168,10 +168,10 @@ fn fill_defaults(conf) {
 }
 
 fn load_config(path) {
-    let conf = {}
-    if is_file(path) {
-        import path as conf
+    if not is_file(path) {
+        return fill_defaults({})
     }
+    import path as conf
     return fill_defaults(conf)
 }
 
@@ -181,6 +181,14 @@ fn trusted_set(conf) {
         s[u] = true
     }
     return s
+}
+
+fn config_note(path, conf) {
+    if is_file(path) {
+        return "config: " + path + " (trusted: " + str(conf.trusted) + ")"
+    }
+    return "config: none found at " + path + " — trusting only root; " +
+        "run `custos.vix init` or set $CUSTOS_CONFIG"
 }
 
 # ---- the fox ----------------------------------------------------------------
@@ -257,7 +265,8 @@ fn cmd_init() {
     print("wrote " + path + " — set `trusted`, then flip `enforce` when you mean it")
 }
 
-fn cmd_who(conf) {
+fn cmd_who(conf, cfg_path) {
+    print(config_note(cfg_path, conf))
     let ts = trusted_set(conf)
     print(pad("USER", 16) + pad("TTY", 12) + pad("PID", 8) + "VERDICT")
     let found = sessions()
@@ -273,13 +282,15 @@ fn cmd_who(conf) {
         "; scan acts, `who` never does")
 }
 
-fn cmd_scan(conf) {
+fn cmd_scan(conf, cfg_path) {
+    print(config_note(cfg_path, conf))
     warn_if_toothless(conf)
     let n = do_scan(conf, conf.enforce, {})
     print("~^._.^~ scan: " + str(n) + " trespasser(s) seen — logged to " + conf.log)
 }
 
-fn cmd_watch(conf) {
+fn cmd_watch(conf, cfg_path) {
+    print(config_note(cfg_path, conf))
     warn_if_toothless(conf)
     print("~^._.^~ the guard fox is watching (poll " + str(conf.poll) +
         "s, enforce " + yn(conf.enforce) + ")")
@@ -359,18 +370,19 @@ if cmd == "init" {
     exit(0)
 }
 
-let conf = load_config(resolve_config_path(config_arg))
+let cfg_path = resolve_config_path(config_arg)
+let conf = load_config(cfg_path)
 
 if cmd == "who" {
-    cmd_who(conf)
+    cmd_who(conf, cfg_path)
     exit(0)
 }
 if cmd == "scan" {
-    cmd_scan(conf)
+    cmd_scan(conf, cfg_path)
     exit(0)
 }
 if cmd == "watch" {
-    cmd_watch(conf)
+    cmd_watch(conf, cfg_path)
     exit(0)
 }
 if cmd == "excubitor" {
