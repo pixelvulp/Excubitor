@@ -13,7 +13,10 @@ language. It keeps long-running commands up: starts them detached, watches
 them, restarts the ones that crash with doubling backoff, and stops them
 cleanly.
 
-One file, no dependencies beyond the Vixen interpreter.
+One file, no dependencies beyond the Vixen interpreter — and riding along
+with it, **Custos** (`custos.vix`), the guard fox: it watches who is logged
+into the machine, growls at trespassers, and — if you flip `enforce` —
+removes them. See [The guard fox](#the-guard-fox--custosvix) below.
 
 ## Quick start
 
