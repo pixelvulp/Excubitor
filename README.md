@@ -115,14 +115,27 @@ let trusted = ["bee"]      # users the fox never touches ("root" always is)
 let poll = 30              # seconds between scans in watch mode
 let enforce = false        # false: growl (alert + log). true: remove their sessions
 let lock_account = false   # with enforce, also lock the account (needs root)
+let allow_self = false     # let the fox remove its own user? almost always no
 let log = "custos.log"     # where the fox writes what it saw and did
 ```
 
 `enforce` is the fox's teeth, and it ships **off**: `false` only alerts and
 logs. `true` removes a trespasser with `pkill -KILL -u <user>` (optionally
-`usermod -L`), logs every command it ran and its exit code. Removal needs
-root; without it the fox warns that it has no teeth. `root` is always
-trusted, whatever the config says.
+`usermod -L`), logs every command it ran and its exit code. Three guards
+against biting the wrong leg:
+
+- **enforce as non-root downgrades to growl-only.** A non-root fox can only
+  ever remove its own user — never the goal — so it says so and refuses to
+  act. Run it as root for teeth.
+- **The fox never removes its own user** unless `allow_self: true` says it
+  may (the one legitimate case: locking your own compromised account from
+  another machine).
+- `root` is always trusted, whatever the config says.
+
+Sessions are read from `who -u`; if that comes back empty while `w -h` sees
+users (some servers don't populate `utmp` for `who`), the fox falls back to
+`w -h` — sessions from that source have no pid column and report `pid 0`,
+which removal doesn't need (`pkill -u` works by user).
 
 The pairing is mutual. Run the fox as a supervised service, so a trespasser
 who kills the fox only gets it back with backoff:
