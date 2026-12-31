@@ -58,18 +58,6 @@ Options: `--config <file>` (or `-c`, or `$EXCUBITOR_CONFIG`) — default
 The config is a Vixen module — plain Vixen, evaluated on load:
 
 ```vix
-let services = {
-    web: {
-        cmd: "python3 -m http.server 8080",
-        cwd: "/srv/www",          # optional
-        env: {PORT: "8081"},      # optional
-        autostart: true,          # optional (default true): picked up by bare `start` and `daemon`
-        restarts: 5,              # optional (default 5): crashes in a row before Excubitor gives up
-        backoff: 1,               # optional (default 1): seconds before the first restart, doubling
-        backoff_max: 30,          # optional (default 30): ceiling for the doubling
-        grace: 5,                 # optional (default 5): seconds between SIGTERM and SIGKILL
-    },
-}
 
 let poll = 0.5                  # optional (default 1): seconds between liveness checks
 let state_dir = ".excubitor"    # optional (default .excubitor): state, pids, logs
