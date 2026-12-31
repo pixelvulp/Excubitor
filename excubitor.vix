@@ -198,6 +198,11 @@ fn sync_state(state, cfgs) {
             state[name] = fresh_record()
         }
     }
+    for name in keys(state) {
+        if not has(cfgs, name) {
+            del(state, name)
+        }
+    }
     return state
 }
 
