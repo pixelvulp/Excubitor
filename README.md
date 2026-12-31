@@ -99,7 +99,7 @@ Its config (`custos.conf.vix`, also a Vixen module — optional; without it the
 fox trusts only root and growls):
 
 ```vix
-let trusted = ["bee"]      # users the fox never touches ("root" always is)
+let trusted = ["yourusername/uid"]      # users the fox never touches ("root" always is)
 let poll = 30              # seconds between scans in watch mode
 let enforce = false        # false: growl (alert + log). true: remove their sessions
 let lock_account = false   # with enforce, also lock the account (needs root)
