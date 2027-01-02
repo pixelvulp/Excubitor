@@ -41,6 +41,12 @@
 # (a `stop`, a manual `start`) is honored on the next tick — the daemon never
 # resurrects a service you stopped.
 #
+# The config is watched, not frozen: its mtime is checked every couple of
+# seconds and a changed file is reloaded live. Added services start (if
+# autostart), removed ones are announced and left running (the loop stops
+# watching them), a changed `cmd` restarts its service, and a config that
+# does not parse is skipped with a note in events.log.
+#
 # Limits worth knowing: `cmd` should stay in the foreground (a command that
 # backgrounds its own children and exits looks like a crash); a `cmd` that
 # daemonizes itself into a new session escapes the group kill; and Ctrl-C on
@@ -156,6 +162,41 @@ fn load_config(path) {
         }
     }
     return conf
+}
+
+fn config_mtime(path) {
+    return to_int(trim(run("stat -c %Y " + shquote(path)).out), -1)
+}
+
+# Live reload. Vixen caches imports by path, so the current file is copied to
+# a fresh snapshot name and the snapshot is imported instead. The snapshot is
+# first evaluated by a child interpreter: a config that does not parse must
+# be skipped, never crash the daemon. Returns nil when the new config cannot
+# be trusted.
+fn load_fresh_config(sd, cfg_path, gen) {
+    let snap = sd + "/conf-snapshot-" + str(gen) + ".vix"
+    copy(cfg_path, snap)
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" {
+        rm(snap)
+        return nil
+    }
+    let probe = run(shquote(exe) + " " + shquote(snap))
+    if not probe.ok {
+        rm(snap)
+        return nil
+    }
+    import snap as fresh
+    rm(snap)
+    if not has(fresh, "services") or type(fresh.services) != "map" or len(keys(fresh.services)) == 0 {
+        return nil
+    }
+    for name in keys(fresh.services) {
+        if trim(opt(fresh.services[name], "cmd", "")) == "" {
+            return nil
+        }
+    }
+    return fresh
 }
 
 # ---- state -----------------------------------------------------------------
@@ -534,7 +575,7 @@ fn cmd_halt(conf, sd) {
     write_state(sd, state)
 }
 
-fn supervise(conf, sd) {
+fn supervise(conf, sd, cfg_path) {
     let cfgs = conf.services
     let poll = opt(conf, "poll", 1.0)
     ensure_dir(sd)
@@ -553,10 +594,55 @@ fn supervise(conf, sd) {
         write_state(sd, first)
     }
 
+    # The config is checked on a 2s ceiling, not every tick: mtime costs one
+    # fork, and at poll 0.5 a fork per tick is allocation churn the #7 leak
+    # cannot afford. 2s is still live enough to feel immediate.
+    let cfg_gen = 0
+    let cfg_mtime = config_mtime(cfg_path)
+    let next_cfg_check = time() + 2.0
+
     while true {
         let state = sync_state(read_state(sd), cfgs)
         let now = time()
         let changed = false
+
+        if now >= next_cfg_check {
+            next_cfg_check = now + 2.0
+            let m = config_mtime(cfg_path)
+            if m != cfg_mtime and m >= 0 {
+                cfg_mtime = m
+                cfg_gen += 1
+                let fresh = load_fresh_config(sd, cfg_path, cfg_gen)
+                if fresh == nil {
+                    event(sd, "config changed, but reload failed — keeping the current one")
+                } else {
+                    let newcfgs = fresh.services
+                    for name in keys(cfgs) {
+                        if not has(newcfgs, name) {
+                            event(sd, name + " removed from config — left running, no longer watched")
+                        }
+                    }
+                    for name in keys(newcfgs) {
+                        if has(cfgs, name) and opt(cfgs[name], "cmd", "") != opt(newcfgs[name], "cmd", "") {
+                            event(sd, name + " cmd changed — restarting")
+                            stop_one(sd, name, cfgs[name], state)
+                            start_one(sd, name, newcfgs[name], state, false)
+                        }
+                    }
+                    let old_cfgs = cfgs
+                    conf = fresh
+                    cfgs = newcfgs
+                    sync_state(state, cfgs)
+                    for name in keys(cfgs) {
+                        if not has(old_cfgs, name) and opt(cfgs[name], "autostart", true) {
+                            start_one(sd, name, cfgs[name], state, false)
+                        }
+                    }
+                    changed = true
+                }
+            }
+        }
+
         for name in keys(cfgs) {
             let cfg = cfgs[name]
             let st = state[name]
@@ -708,7 +794,7 @@ if cmd == "supervise" or cmd == "daemon" or cmd == "halt" {
     hop_to_fast_engine(args)
 }
 if cmd == "supervise" {
-    supervise(conf, sd)
+    supervise(conf, sd, cfg_path)
     exit(0)
 }
 if cmd == "daemon" {
