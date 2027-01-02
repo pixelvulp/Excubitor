@@ -565,6 +565,7 @@ fn cmd_halt(conf, sd) {
             print("daemon: not running (stale pidfile)")
         }
         run("rm -f " + shquote(pf))
+        run("rm -rf " + shquote(sd + "/loop.lock"))
     } else {
         print("daemon: not running")
     }
@@ -575,7 +576,42 @@ fn cmd_halt(conf, sd) {
     write_state(sd, state)
 }
 
+# Only one loop may watch at a time: two loops fight over state.tsv, each
+# spawns the same services, and the survivor's ledger is fiction. Vixen has
+# no flock, but mkdir is atomic — the directory appears or it does not. The
+# lock holds the holder's pid, so a lock outliving its owner (a kill, a
+# crash) is taken over, not obeyed.
+fn my_pid() {
+    return to_int(trim(run("echo $PPID").out), 0)
+}
+
+fn acquire_loop_lock(sd) {
+    ensure_dir(sd)
+    let d = sd + "/loop.lock"
+    let me = my_pid()
+    let tries = 0
+    while tries < 3 {
+        tries += 1
+        let r = run("mkdir " + shquote(d) + " 2>/dev/null")
+        if r.code == 0 {
+            write_file(d + "/pid", str(me) + "\n")
+            write_file(sd + "/daemon.pid", str(me) + "\n")
+            return me
+        }
+        let holder = 0
+        if is_file(d + "/pid") {
+            holder = to_int(read(d + "/pid"), 0)
+        }
+        if proc_alive(holder) {
+            fail("another supervise loop is running (pid " + str(holder) + ")")
+        }
+        run("rm -rf " + shquote(d))
+    }
+    fail("could not acquire the supervise lock at " + d)
+}
+
 fn supervise(conf, sd, cfg_path) {
+    let me = acquire_loop_lock(sd)
     let cfgs = conf.services
     let poll = opt(conf, "poll", 1.0)
     ensure_dir(sd)
