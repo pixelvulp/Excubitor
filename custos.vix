@@ -169,6 +169,25 @@ fn sessions() {
     return parse_w(w.out)
 }
 
+# The NAME column can hold a bare uid — console/seat sessions right after a
+# boot resolve late, and `who` then prints "1000" where a name belongs. A
+# verdict on "1000" is a verdict on nobody: resolve digits through the passwd
+# database before judging, and report nil when the uid has no name. The fox
+# never bites what it cannot name.
+fn resolve_user(name) {
+    if not is_digits(name) {
+        return name
+    }
+    let r = run("LC_ALL=C getent passwd " + shquote(name) + " 2>/dev/null")
+    if r.ok and trim(r.out) != "" {
+        let f = split(r.out, ":")
+        if len(f) > 0 and trim(f[0]) != "" {
+            return f[0]
+        }
+    }
+    return nil
+}
+
 # ---- config -----------------------------------------------------------------
 
 fn resolve_config_path(explicit) {
@@ -295,6 +314,15 @@ fn do_scan(conf, acting, already) {
     let found = sessions()
     let trespassers = 0
     for s in found {
+        let uname = resolve_user(s.user)
+        if uname == nil {
+            eprint("~^._.^~ unnamed session '" + s.user + "' on " + s.tty +
+                " (pid " + str(s.pid) + ") — cannot name it, cannot judge it, will not bite it")
+            log_line(conf.log, "UNRESOLVED user=" + s.user + " tty=" + s.tty +
+                " pid=" + str(s.pid) + " action=skipped-unnamed")
+            continue
+        }
+        s.user = uname
         if has(ts, s.user) {
             continue
         }
@@ -354,11 +382,19 @@ fn cmd_who(conf, cfg_path) {
     print(pad("USER", 16) + pad("TTY", 12) + pad("PID", 8) + "VERDICT")
     let found = sessions()
     for s in found {
-        let verdict = "trusted"
-        if not has(ts, s.user) {
+        let uname = resolve_user(s.user)
+        let verdict = ""
+        let shown = s.user
+        if uname == nil {
+            verdict = "unnamed — spared"
+        } else if has(ts, uname) {
+            verdict = "trusted"
+            shown = uname
+        } else {
             verdict = "TRESPASSER"
+            shown = uname
         }
-        print(pad(s.user, 16) + pad(s.tty, 12) + pad(str(s.pid), 8) + verdict)
+        print(pad(shown, 16) + pad(s.tty, 12) + pad(str(s.pid), 8) + verdict)
     }
     print("")
     print(str(len(found)) + " session(s) — enforce is " + yn(conf.enforce) +
@@ -377,6 +413,21 @@ fn cmd_watch(conf, cfg_path) {
     print("~^._.^~ the guard fox is watching (poll " + str(conf.poll) +
         "s, enforce " + yn(acting) + ")")
     let already = {}
+    let ts = trusted_set(conf)
+    let first = sessions()
+    let any_named = false
+    for s in first {
+        let uname = resolve_user(s.user)
+        if uname != nil and has(ts, uname) {
+            any_named = true
+        }
+    }
+    if len(first) > 0 and not any_named {
+        eprint("~^._.^~ WARNING: no trusted user matches any active session.")
+        eprint("~^._.^~ if every session shows 'unnamed — spared' or 'TRESPASSER',")
+        eprint("~^._.^~ check `trusted` in " + cfg_path + " — a typo (or a list")
+        eprint("~^._.^~ written as one string) bites the wrong names.")
+    }
     while true {
         do_scan(conf, acting, already)
         sleep(conf.poll)
